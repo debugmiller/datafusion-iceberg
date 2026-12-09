@@ -32,6 +32,7 @@ use iceberg::table::Table;
 
 use crate::error::to_datafusion_error;
 use crate::read::IcebergDataSource;
+use crate::read::parquet_scan::try_parquet_scan;
 
 /// Static table provider for read-only snapshot access.
 ///
@@ -117,11 +118,24 @@ impl TableProvider for IcebergStaticTableProvider {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if let Some(plan) = try_parquet_scan(
+            state,
+            &self.table,
+            self.snapshot_id,
+            &self.schema,
+            projection,
+            filters,
+            limit,
+        )
+        .await?
+        {
+            return Ok(plan);
+        }
         // Use cached table (no refresh)
         let source = IcebergDataSource::builder(self.table.clone(), self.schema.clone())
             .with_snapshot_id(self.snapshot_id)

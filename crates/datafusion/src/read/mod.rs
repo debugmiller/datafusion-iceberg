@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+pub(crate) mod parquet_scan;
 pub(crate) mod predicate;
 pub(crate) mod scan;
 

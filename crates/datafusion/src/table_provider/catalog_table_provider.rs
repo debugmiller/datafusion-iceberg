@@ -37,6 +37,7 @@ use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use crate::error::to_datafusion_error;
 use crate::metadata::table::IcebergMetadataTableProvider;
 use crate::read::IcebergDataSource;
+use crate::read::parquet_scan::try_parquet_scan;
 use crate::write::commit::IcebergCommitExec;
 use crate::write::exec::IcebergWriteExec;
 use crate::write::project::project_with_partition;
@@ -126,7 +127,7 @@ impl TableProvider for IcebergCatalogTableProvider {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -137,6 +138,19 @@ impl TableProvider for IcebergCatalogTableProvider {
             .load_table(&self.table_ident)
             .await
             .map_err(to_datafusion_error)?;
+        if let Some(plan) = try_parquet_scan(
+            state,
+            &table,
+            None,
+            &self.schema,
+            projection,
+            filters,
+            limit,
+        )
+        .await?
+        {
+            return Ok(plan);
+        }
 
         // Create scan with fresh metadata (always use current snapshot)
         let source = IcebergDataSource::builder(table, self.schema.clone())
@@ -457,7 +471,7 @@ mod tests {
 
         // Columns come back in the projection's order, not the table's.
         let source = IcebergDataSource::builder(table.clone(), schema.clone())
-            .with_projection(Some(&vec![1, 0]))
+            .with_projection(Some(&[1, 0]))
             .build()
             .unwrap();
         let projected = source.schema();
@@ -470,7 +484,7 @@ mod tests {
         "#);
 
         let err = IcebergDataSource::builder(table, schema)
-            .with_projection(Some(&vec![0, out_of_range]))
+            .with_projection(Some(&[0, out_of_range]))
             .build()
             .unwrap_err();
         assert_eq!(
