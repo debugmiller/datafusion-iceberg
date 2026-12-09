@@ -36,9 +36,9 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::encryption::decrypt::FileDecryptionProperties;
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{KeyValue, ParquetMetaData, ParquetMetaDataBuilder};
+use parquet::file::metadata::ParquetMetaData;
 
-use super::{TASK_INDEX_KEY, TaskIndex};
+use super::TaskIndex;
 use crate::to_datafusion_error;
 
 /// Opens each [`PartitionedFile`] with its task's [`FileIO`] path, size and
@@ -68,35 +68,27 @@ impl ParquetFileReaderFactory for IcebergParquetFileReaderFactory {
         Ok(Box::new(IcebergParquetFileReader::try_new(
             self.file_io.clone(),
             task,
-            Some(task_index),
         )?))
     }
 }
 
 /// Opens the file on first use, as [`ParquetFileReaderFactory::create_reader`]
-/// cannot wait. Decrypts the file with its key metadata and, given a task
-/// index, adds it to the metadata under [`TASK_INDEX_KEY`].
+/// cannot wait, and decrypts it with its key metadata.
 pub(super) struct IcebergParquetFileReader {
     file_io: FileIO,
     path: String,
     size: u64,
     decryption: Option<Arc<FileDecryptionProperties>>,
-    task_index: Option<usize>,
     inner: Option<ArrowFileReader>,
 }
 
 impl IcebergParquetFileReader {
-    pub(super) fn try_new(
-        file_io: FileIO,
-        task: &FileScanTask,
-        task_index: Option<usize>,
-    ) -> Result<Self> {
+    pub(super) fn try_new(file_io: FileIO, task: &FileScanTask) -> Result<Self> {
         Ok(Self {
             file_io,
             path: task.data_file_path().to_string(),
             size: task.file_size_in_bytes(),
             decryption: task.key_metadata().map(decryption_properties).transpose()?,
-            task_index,
             inner: None,
         })
     }
@@ -162,26 +154,7 @@ impl AsyncFileReader for IcebergParquetFileReader {
                 ),
                 None => options.cloned(),
             };
-            let task_index = self.task_index;
-            let metadata = self.inner().await?.get_metadata(options.as_ref()).await?;
-            let Some(task_index) = task_index else {
-                return Ok(metadata);
-            };
-            let mut key_values = metadata
-                .file_metadata()
-                .key_value_metadata()
-                .cloned()
-                .unwrap_or_default();
-            key_values.retain(|kv| kv.key != TASK_INDEX_KEY);
-            key_values.push(KeyValue::new(
-                TASK_INDEX_KEY.to_string(),
-                task_index.to_string(),
-            ));
-            let metadata =
-                ParquetMetaDataBuilder::new_from_metadata(Arc::unwrap_or_clone(metadata))
-                    .set_key_value_metadata(Some(key_values))
-                    .build();
-            Ok(Arc::new(metadata))
+            self.inner().await?.get_metadata(options.as_ref()).await
         }
         .boxed()
     }
@@ -189,7 +162,7 @@ impl AsyncFileReader for IcebergParquetFileReader {
 
 /// The number of rows in `task`'s data file, from its footer.
 pub(super) async fn file_row_count(file_io: &FileIO, task: &FileScanTask) -> Result<u64> {
-    let mut reader = IcebergParquetFileReader::try_new(file_io.clone(), task, None)?;
+    let mut reader = IcebergParquetFileReader::try_new(file_io.clone(), task)?;
     let metadata = reader.get_metadata(None).await?;
     Ok(metadata.file_metadata().num_rows() as u64)
 }

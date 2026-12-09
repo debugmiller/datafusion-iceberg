@@ -41,18 +41,20 @@ use iceberg::arrow::{ColumnConstant, ColumnSource, FileColumnPlan, PromotePlan};
 use iceberg::scan::FileScanTask;
 use iceberg::spec::PrimitiveLiteral;
 
-use super::{PARQUET_FIELD_ID_META_KEY, TASK_INDEX_KEY};
+use super::PARQUET_FIELD_ID_META_KEY;
 use crate::to_datafusion_error;
 
 /// Rewrites each file's expressions with the file's [`FileColumnPlan`]: a
 /// column becomes the file column with its field id, converted to the table
-/// type, or a literal for a partition value or a field the file lacks.
+/// type, or a literal for a field the file lacks.
 ///
-/// The factory gets only schemas, so it finds the file's task through
-/// [`TASK_INDEX_KEY`] in the physical schema's metadata.
+/// The factory gets only schemas, so it plans every file from `template`, a
+/// task with the scan's schema and name mapping but no partition. Identity
+/// partition values reach the scan as exact file statistics instead, which
+/// DataFusion turns into literals before this adapter runs.
 #[derive(Debug)]
 pub(super) struct IcebergPhysicalExprAdapterFactory {
-    pub(super) tasks: Arc<[FileScanTask]>,
+    pub(super) template: FileScanTask,
 }
 
 impl PhysicalExprAdapterFactory for IcebergPhysicalExprAdapterFactory {
@@ -61,19 +63,11 @@ impl PhysicalExprAdapterFactory for IcebergPhysicalExprAdapterFactory {
         logical_file_schema: ArrowSchemaRef,
         physical_file_schema: ArrowSchemaRef,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-        let task_index: usize = physical_file_schema
-            .metadata()
-            .get(TASK_INDEX_KEY)
-            .and_then(|index| index.parse().ok())
-            .ok_or_else(|| {
-                exec_datafusion_err!("file schema does not name its Iceberg task")
-            })?;
-        let task = self
-            .tasks
-            .get(task_index)
-            .ok_or_else(|| exec_datafusion_err!("no Iceberg task {task_index}"))?;
-        let plan = FileColumnPlan::try_new_for_file_schema(task, &physical_file_schema)
-            .map_err(to_datafusion_error)?;
+        let plan = FileColumnPlan::try_new_for_file_schema(
+            &self.template,
+            &physical_file_schema,
+        )
+        .map_err(to_datafusion_error)?;
         let plan_index_by_field_id = plan
             .output_schema()
             .fields()
@@ -265,7 +259,7 @@ pub(super) fn field_id(field: &Field) -> Option<i32> {
 }
 
 /// `value` as a scalar of `data_type`, or a null of that type for `None`.
-fn literal(
+pub(super) fn literal(
     value: Option<&PrimitiveLiteral>,
     data_type: &DataType,
 ) -> Result<ScalarValue> {

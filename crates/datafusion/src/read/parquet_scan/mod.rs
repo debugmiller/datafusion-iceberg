@@ -27,20 +27,25 @@
 //! delete.
 //!
 //! The adapter factory gets only the logical and physical schemas, not the
-//! file. The reader therefore adds [`TASK_INDEX_KEY`] to each file's key-value
-//! metadata, which DataFusion's opener carries into the physical schema the
-//! adapter sees.
+//! file, so everything specific to one file reaches DataFusion through the
+//! [`PartitionedFile`]: identity partition values as exact column statistics,
+//! which the opener turns into literals, and the task's index for the reader
+//! and the equality delete filter.
 
 mod adapter;
 mod equality_deletes;
 mod reader;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, SchemaRef as ArrowSchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::config::TableParquetOptions;
-use datafusion::common::{ScalarValue, exec_datafusion_err, not_impl_err};
+use datafusion::common::stats::Precision;
+use datafusion::common::{
+    ColumnStatistics, ScalarValue, Statistics, exec_datafusion_err, not_impl_err,
+};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::object_store::ObjectStoreUrl;
 use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
@@ -54,24 +59,22 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr;
 use futures::TryStreamExt;
 use iceberg::Runtime;
-use iceberg::arrow::CachingDeleteFileLoader;
 use iceberg::arrow::delete_file_loader::DeleteLoader;
+use iceberg::arrow::{CachingDeleteFileLoader, constants_map};
 use iceberg::delete_vector::DeleteVector;
 use iceberg::io::FileIO;
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{DataContentType, DataFileFormat};
+use iceberg::spec::{
+    DataContentType, DataFileFormat, Schema as IcebergSchema, Transform,
+};
 use iceberg::table::Table;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 
-use self::adapter::IcebergPhysicalExprAdapterFactory;
+use self::adapter::{IcebergPhysicalExprAdapterFactory, field_id, literal};
 use self::equality_deletes::{EqualityDeleteExec, equality_field_ids, field_path};
 use self::reader::{IcebergParquetFileReaderFactory, file_row_count};
 use super::predicate::convert_filters_to_predicate;
 use crate::to_datafusion_error;
-
-/// Key-value metadata entry, added to each file's footer as it is read, that
-/// names the file's task by its index into the scan's tasks.
-const TASK_INDEX_KEY: &str = "iceberg.datafusion.task-index";
 
 /// The partition column that carries each row's task index to an
 /// [`EqualityDeleteExec`].
@@ -158,6 +161,9 @@ async fn parquet_scan_of_tasks(
             PartitionedFile::new(task.data_file_path(), task.file_size_in_bytes())
                 .with_range(task.start() as i64, (task.start() + task.length()) as i64)
                 .with_extension(TaskIndex(task_index));
+        if let Some(statistics) = partition_statistics(task, schema)? {
+            file = file.with_statistics(Arc::new(statistics));
+        }
         if has_equality_deletes {
             file.partition_values = vec![ScalarValue::UInt64(Some(task_index as u64))];
         }
@@ -233,7 +239,7 @@ async fn parquet_scan_of_tasks(
             // A limit below the delete filter would stop before enough rows survive it.
             .with_limit(if has_equality_deletes { None } else { limit })
             .with_expr_adapter(Some(Arc::new(IcebergPhysicalExprAdapterFactory {
-                tasks: Arc::clone(&tasks),
+                template: template_task(&tasks)?,
             })))
             .build();
     let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
@@ -247,6 +253,91 @@ async fn parquet_scan_of_tasks(
         tasks,
         concurrency,
     )?))
+}
+
+/// Statistics that give each of `task`'s identity partition values as its
+/// column's only value, or `None` if the task has none.
+///
+/// Null partition values are left out, as `constants_map` leaves them out: the
+/// column is then read from the file, or takes its default if the file lacks it.
+fn partition_statistics(
+    task: &FileScanTask,
+    schema: &ArrowSchemaRef,
+) -> Result<Option<Statistics>> {
+    let (Some(spec), Some(partition)) = (task.partition_spec(), task.partition()) else {
+        return Ok(None);
+    };
+    let constants =
+        constants_map(spec, partition, task.schema()).map_err(to_datafusion_error)?;
+    let mut statistics = Statistics::new_unknown(schema);
+    let mut any = false;
+    for (index, field) in schema.fields().iter().enumerate() {
+        let Some(datum) = field_id(field).and_then(|id| constants.get(&id)) else {
+            continue;
+        };
+        let value = literal(Some(datum.literal()), field.data_type())?;
+        statistics.column_statistics[index] = ColumnStatistics::new_unknown()
+            .with_min_value(Precision::Exact(value.clone()))
+            .with_max_value(Precision::Exact(value))
+            .with_null_count(Precision::Exact(0));
+        any = true;
+    }
+    Ok(any.then_some(statistics))
+}
+
+/// A task with the scan's schema, projection and name mapping, and no data
+/// file or partition, to plan any file's columns from its schema alone.
+///
+/// Identity partition source columns are optional in its schema. A file that
+/// lacks one gets its partition value from the statistics, or, when that value
+/// is null, a null; the template must not reject the file for lacking it.
+fn template_task(tasks: &[FileScanTask]) -> Result<FileScanTask> {
+    let builder = FileScanTask::builder()
+        .with_file_size_in_bytes(0)
+        .with_start(0)
+        .with_length(0)
+        .with_data_file_path(String::new())
+        .with_data_file_format(DataFileFormat::Parquet);
+    let Some(task) = tasks.first() else {
+        return builder
+            .with_schema(Arc::new(
+                IcebergSchema::builder()
+                    .build()
+                    .map_err(to_datafusion_error)?,
+            ))
+            .with_project_field_ids(vec![])
+            .with_case_sensitive(true)
+            .build()
+            .map_err(to_datafusion_error);
+    };
+    let identity_sources: HashSet<i32> = tasks
+        .iter()
+        .filter_map(|task| task.partition_spec())
+        .flat_map(|spec| spec.fields())
+        .filter(|field| field.transform == Transform::Identity)
+        .map(|field| field.source_id)
+        .collect();
+    let fields = task.schema().as_struct().fields().iter().map(|field| {
+        if field.required && identity_sources.contains(&field.id) {
+            let mut field = field.as_ref().clone();
+            field.required = false;
+            Arc::new(field)
+        } else {
+            Arc::clone(field)
+        }
+    });
+    let schema = IcebergSchema::builder()
+        .with_schema_id(task.schema().schema_id())
+        .with_fields(fields)
+        .build()
+        .map_err(to_datafusion_error)?;
+    builder
+        .with_schema(Arc::new(schema))
+        .with_project_field_ids(task.project_field_ids().to_vec())
+        .with_name_mapping(task.name_mapping().cloned())
+        .with_case_sensitive(task.case_sensitive())
+        .build()
+        .map_err(to_datafusion_error)
 }
 
 /// Splits `files` into at most `concurrency` groups, keeping one empty group
