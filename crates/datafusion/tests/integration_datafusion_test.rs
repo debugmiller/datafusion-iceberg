@@ -29,6 +29,7 @@ use datafusion::arrow::compute::{
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema as ArrowSchema};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::TableProvider;
+use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
@@ -49,7 +50,6 @@ use iceberg::{
 use iceberg_datafusion::metadata::{
     IcebergMetadataDataSource, IcebergMetadataTableProvider,
 };
-use iceberg_datafusion::read::IcebergDataSource;
 use iceberg_datafusion::write::{IcebergCommitExec, IcebergWriteExec};
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergCatalogTableProvider, IcebergStaticTableProvider,
@@ -163,7 +163,7 @@ async fn test_provider_plan_stream_schema() -> Result<(), Box<dyn Error>> {
 
     let task_ctx = Arc::new(df.task_ctx());
     let plan = df.create_physical_plan().await.unwrap();
-    let stream = plan.execute(1, task_ctx).unwrap();
+    let stream = plan.execute(0, task_ctx).unwrap();
 
     // Ensure both the plan and the stream conform to the same schema
     assert_eq!(plan.schema(), stream.schema());
@@ -895,41 +895,24 @@ async fn test_insert_into_partitioned() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Executes `plan`, which must have a single partition, and returns its rows.
+/// Executes each partition of `plan` in turn and returns their rows.
 async fn run_batches(
     plan: &dyn ExecutionPlan,
     ctx: &SessionContext,
 ) -> Result<Vec<RecordBatch>, Box<dyn Error>> {
-    assert_eq!(plan.properties().partitioning.partition_count(), 1);
-    let stream = plan.execute(0, ctx.task_ctx())?;
-    Ok(collect(stream).await?)
+    let mut batches = Vec::new();
+    for partition in 0..plan.properties().partitioning.partition_count() {
+        batches.extend(collect(plan.execute(partition, ctx.task_ctx())?).await?);
+    }
+    Ok(batches)
 }
 
-/// Executes `plan`, which must have a single partition, and renders its rows
-/// as a table.
+/// Executes each partition of `plan` in turn and renders its rows as a table.
 async fn run(
     plan: &dyn ExecutionPlan,
     ctx: &SessionContext,
 ) -> Result<String, Box<dyn Error>> {
     Ok(pretty_format_batches(&run_batches(plan, ctx).await?)?.to_string())
-}
-
-/// Rebuilds `scan` from its accessors alone, as a codec would.
-fn rebuild_scan(scan: &IcebergDataSource) -> IcebergDataSource {
-    IcebergDataSource::builder(scan.table().clone(), scan.schema())
-        .with_snapshot_id(scan.snapshot_id())
-        .with_predicate(scan.predicate().cloned())
-        .with_fetch(scan.fetch())
-        .build()
-        .unwrap()
-}
-
-async fn run_source(
-    source: &IcebergDataSource,
-    ctx: &SessionContext,
-) -> Result<String, Box<dyn Error>> {
-    let exec = DataSourceExec::from_data_source(source.clone());
-    run(exec.as_ref(), ctx).await
 }
 
 /// Returns the first node of type `T` in `plan`, depth first.
@@ -1003,8 +986,7 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
         | 2     |
         +-------+"#);
 
-    // Read path: a scan pinned to a snapshot, rebuilt from its accessors,
-    // returns the same rows.
+    // Read path: a scan pinned to a snapshot reads that snapshot's rows.
     let table = client.load_table(&ident).await?;
     let snapshot_id = table.metadata().current_snapshot_id().unwrap();
     let pinned =
@@ -1024,60 +1006,32 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
         .current_snapshot_id()
         .unwrap();
     assert_ne!(latest_snapshot_id, snapshot_id);
-    let plan = ctx
-        .sql("SELECT foo2 FROM pinned WHERE foo1 = 1")
+    let batches = ctx
+        .sql("SELECT foo1, foo2 FROM pinned WHERE foo1 = 1")
         .await?
-        .create_physical_plan()
+        .collect()
         .await?;
-    let scan_exec = find_node::<DataSourceExec>(&plan).expect("a data source");
-    let scan = scan_exec
-        .data_source()
-        .downcast_ref::<IcebergDataSource>()
-        .expect("an Iceberg data source");
-    assert_eq!(
-        scan.predicate().map(ToString::to_string).as_deref(),
-        Some("foo1 = 1")
-    );
-    let rebuilt = rebuild_scan(scan);
-    assert_eq!(rebuilt.schema(), scan.schema());
-    let expected = run_source(scan, &ctx).await?;
-    insta::assert_snapshot!(&expected, @r#"
+    insta::assert_snapshot!(pretty_format_batches(&batches)?.to_string(), @r#"
         +------+------+
         | foo1 | foo2 |
         +------+------+
         | 1    | alan |
         +------+------+"#);
-    assert_eq!(run_source(&rebuilt, &ctx).await?, expected);
 
-    // Without a projection the scan reads every column by name, and its limit
-    // is kept.
+    // The scan keeps its limit.
     let plan = pinned.scan(&ctx.state(), None, &[], Some(1)).await?;
-    let scan_exec = plan
+    let config = plan
         .downcast_ref::<DataSourceExec>()
-        .expect("a data source");
-    let scan = scan_exec
+        .expect("a data source")
         .data_source()
-        .downcast_ref::<IcebergDataSource>()
-        .expect("an Iceberg data source");
-    assert_eq!(scan.schema(), pinned.schema());
-    let rebuilt = rebuild_scan(scan);
-    assert_eq!(rebuilt.fetch(), Some(1));
-    let expected = run_source(scan, &ctx).await?;
-    insta::assert_snapshot!(&expected, @r#"
-        +------+------+
-        | foo1 | foo2 |
-        +------+------+
-        | 1    | alan |
-        +------+------+"#);
-    assert_eq!(run_source(&rebuilt, &ctx).await?, expected);
+        .downcast_ref::<FileScanConfig>()
+        .expect("a file scan");
+    assert_eq!(config.limit, Some(1));
+    assert_eq!(plan.schema(), pinned.schema());
 
-    // A scan reads the columns of its schema and no others, so one built over
-    // part of the table returns only those columns, from the pinned snapshot.
-    let foo2_only = Arc::new(pinned.schema().project(&[1])?);
-    let partial = IcebergDataSource::builder(pinned.table().clone(), foo2_only)
-        .with_snapshot_id(Some(snapshot_id))
-        .build()?;
-    insta::assert_snapshot!(&run_source(&partial, &ctx).await?, @r#"
+    // A projected scan returns only those columns, from the pinned snapshot.
+    let plan = pinned.scan(&ctx.state(), Some(&[1]), &[], None).await?;
+    insta::assert_snapshot!(&run(plan.as_ref(), &ctx).await?, @r#"
         +--------+
         | foo2   |
         +--------+

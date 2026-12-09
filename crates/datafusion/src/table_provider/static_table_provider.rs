@@ -21,7 +21,6 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::{exec_datafusion_err, not_impl_err};
-use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
 use datafusion::logical_expr::dml::InsertOp;
@@ -31,8 +30,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
 
 use crate::error::to_datafusion_error;
-use crate::read::IcebergDataSource;
-use crate::read::parquet_scan::try_parquet_scan;
+use crate::read::parquet_scan::parquet_scan;
 
 /// Static table provider for read-only snapshot access.
 ///
@@ -123,7 +121,8 @@ impl TableProvider for IcebergStaticTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if let Some(plan) = try_parquet_scan(
+        // Use cached table (no refresh)
+        parquet_scan(
             state,
             &self.table,
             self.snapshot_id,
@@ -132,18 +131,7 @@ impl TableProvider for IcebergStaticTableProvider {
             filters,
             limit,
         )
-        .await?
-        {
-            return Ok(plan);
-        }
-        // Use cached table (no refresh)
-        let source = IcebergDataSource::builder(self.table.clone(), self.schema.clone())
-            .with_snapshot_id(self.snapshot_id)
-            .with_projection(projection)
-            .with_filters(filters)
-            .with_fetch(limit)
-            .build()?;
-        Ok(DataSourceExec::from_data_source(source))
+        .await
     }
 
     fn supports_filters_pushdown(
@@ -169,13 +157,19 @@ impl TableProvider for IcebergStaticTableProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use datafusion::common::Column;
+    use datafusion::datasource::physical_plan::FileScanConfig;
+    use datafusion::datasource::source::DataSourceExec;
     use datafusion::prelude::SessionContext;
-    use iceberg::TableIdent;
     use iceberg::io::FileIO;
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
     use iceberg::table::{StaticTable, Table};
+    use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
+    use tempfile::TempDir;
 
     use super::*;
 
@@ -253,80 +247,97 @@ mod tests {
 
     #[tokio::test]
     async fn test_static_provider_scan() {
-        let table = get_test_table_from_metadata_file().await;
+        let (table, _temp_dir) = get_empty_test_table().await;
         let table_provider =
             IcebergStaticTableProvider::try_new_from_table(table.clone()).unwrap();
         let ctx = SessionContext::new();
         ctx.register_table("mytable", Arc::new(table_provider))
             .unwrap();
 
-        // Test that scan operations work correctly
         let df = ctx.sql("SELECT count(*) FROM mytable").await.unwrap();
-        let physical_plan = df.create_physical_plan().await;
-        assert!(physical_plan.is_ok());
+        df.create_physical_plan().await.unwrap();
     }
 
     #[tokio::test]
     async fn test_limit_pushdown_static_provider() {
         use datafusion::datasource::TableProvider;
 
-        let table = get_test_table_from_metadata_file().await;
+        let (table, _temp_dir) = get_empty_test_table().await;
         let table_provider =
             IcebergStaticTableProvider::try_new_from_table(table.clone()).unwrap();
-
         let ctx = SessionContext::new();
-        let state = ctx.state();
 
-        // Test scan with limit
         let scan_plan = table_provider
-            .scan(&state, None, &[], Some(10))
+            .scan(&ctx.state(), None, &[], Some(10))
             .await
             .unwrap();
 
-        // Verify that the scan plan wraps an IcebergDataSource.
-        let iceberg_scan = scan_plan
-            .downcast_ref::<DataSourceExec>()
-            .expect("Expected DataSourceExec")
-            .data_source()
-            .downcast_ref::<IcebergDataSource>()
-            .expect("Expected IcebergDataSource");
-
-        // Verify the limit is set
-        assert_eq!(
-            iceberg_scan.fetch(),
-            Some(10),
-            "Limit should be set to 10 in the scan plan"
-        );
+        assert_eq!(scan_limit(&scan_plan), Some(10));
     }
 
     #[tokio::test]
     async fn test_no_limit_pushdown() {
         use datafusion::datasource::TableProvider;
 
-        let table = get_test_table_from_metadata_file().await;
+        let (table, _temp_dir) = get_empty_test_table().await;
         let table_provider =
             IcebergStaticTableProvider::try_new_from_table(table.clone()).unwrap();
-
         let ctx = SessionContext::new();
-        let state = ctx.state();
 
-        // Test scan without limit
-        let scan_plan = table_provider.scan(&state, None, &[], None).await.unwrap();
+        let scan_plan = table_provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .unwrap();
 
-        // Verify that the scan plan wraps an IcebergDataSource.
-        let iceberg_scan = scan_plan
-            .downcast_ref::<DataSourceExec>()
+        assert_eq!(scan_limit(&scan_plan), None);
+    }
+
+    fn scan_limit(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+        plan.downcast_ref::<DataSourceExec>()
             .expect("Expected DataSourceExec")
             .data_source()
-            .downcast_ref::<IcebergDataSource>()
-            .expect("Expected IcebergDataSource");
+            .downcast_ref::<FileScanConfig>()
+            .expect("Expected FileScanConfig")
+            .limit
+    }
 
-        // Verify the limit is None
-        assert_eq!(
-            iceberg_scan.fetch(),
-            None,
-            "Limit should be None when not specified"
-        );
+    async fn get_empty_test_table() -> (Table, TempDir) {
+        let temp_dir = TempDir::new().unwrap();
+        let warehouse_path = temp_dir.path().to_str().unwrap().to_string();
+        let catalog = MemoryCatalogBuilder::default()
+            .load(
+                "memory",
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_string(),
+                    warehouse_path.clone(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let namespace = NamespaceIdent::new("static_ns".to_string());
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .unwrap();
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+        let table = catalog
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("static_table".to_string())
+                    .location(format!("{warehouse_path}/static_table"))
+                    .schema(schema)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        (table, temp_dir)
     }
 
     async fn get_test_table_from_metadata_file() -> Table {

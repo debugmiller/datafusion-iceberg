@@ -22,7 +22,6 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::{config_datafusion_err, not_impl_err};
-use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
 use datafusion::logical_expr::dml::InsertOp;
@@ -36,8 +35,7 @@ use iceberg::{Catalog, NamespaceIdent, TableIdent};
 
 use crate::error::to_datafusion_error;
 use crate::metadata::table::IcebergMetadataTableProvider;
-use crate::read::IcebergDataSource;
-use crate::read::parquet_scan::try_parquet_scan;
+use crate::read::parquet_scan::parquet_scan;
 use crate::write::commit::IcebergCommitExec;
 use crate::write::exec::IcebergWriteExec;
 use crate::write::project::project_with_partition;
@@ -138,7 +136,8 @@ impl TableProvider for IcebergCatalogTableProvider {
             .load_table(&self.table_ident)
             .await
             .map_err(to_datafusion_error)?;
-        if let Some(plan) = try_parquet_scan(
+        // Scan with fresh metadata (always use current snapshot)
+        parquet_scan(
             state,
             &table,
             None,
@@ -147,18 +146,7 @@ impl TableProvider for IcebergCatalogTableProvider {
             filters,
             limit,
         )
-        .await?
-        {
-            return Ok(plan);
-        }
-
-        // Create scan with fresh metadata (always use current snapshot)
-        let source = IcebergDataSource::builder(table, self.schema.clone())
-            .with_projection(projection)
-            .with_filters(filters)
-            .with_fetch(limit)
-            .build()?;
-        Ok(DataSourceExec::from_data_source(source))
+        .await
     }
 
     fn supports_filters_pushdown(
@@ -248,6 +236,8 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::datasource::TableProvider;
+    use datafusion::datasource::physical_plan::FileScanConfig;
+    use datafusion::datasource::source::DataSourceExec;
     use datafusion::error::DataFusionError;
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::SessionContext;
@@ -440,23 +430,16 @@ mod tests {
         let ctx = SessionContext::new();
         let state = ctx.state();
 
-        // Test scan with limit
         let scan_plan = provider.scan(&state, None, &[], Some(5)).await.unwrap();
 
-        // Verify that the scan plan wraps an IcebergDataSource.
-        let iceberg_scan = scan_plan
+        let limit = scan_plan
             .downcast_ref::<DataSourceExec>()
             .expect("Expected DataSourceExec")
             .data_source()
-            .downcast_ref::<IcebergDataSource>()
-            .expect("Expected IcebergDataSource");
-
-        // Verify the limit is set
-        assert_eq!(
-            iceberg_scan.fetch(),
-            Some(5),
-            "Limit should be set to 5 in the scan plan"
-        );
+            .downcast_ref::<FileScanConfig>()
+            .expect("Expected FileScanConfig")
+            .limit;
+        assert_eq!(limit, Some(5));
     }
 
     #[tokio::test]
@@ -469,12 +452,21 @@ mod tests {
             Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).unwrap());
         let out_of_range = schema.fields().len();
 
+        let provider = IcebergCatalogTableProvider::try_new(
+            Arc::clone(&catalog),
+            table_ident.namespace().clone(),
+            table_ident.name().to_string(),
+        )
+        .await
+        .unwrap();
+        let state = SessionContext::new().state();
+
         // Columns come back in the projection's order, not the table's.
-        let source = IcebergDataSource::builder(table.clone(), schema.clone())
-            .with_projection(Some(&[1, 0]))
-            .build()
+        let plan = provider
+            .scan(&state, Some(&[1, 0]), &[], None)
+            .await
             .unwrap();
-        let projected = source.schema();
+        let projected = plan.schema();
         let names: Vec<_> = projected.fields().iter().map(|f| f.name()).collect();
         insta::assert_debug_snapshot!(names, @r#"
         [
@@ -483,9 +475,9 @@ mod tests {
         ]
         "#);
 
-        let err = IcebergDataSource::builder(table, schema)
-            .with_projection(Some(&[0, out_of_range]))
-            .build()
+        let err = provider
+            .scan(&state, Some(&[0, out_of_range]), &[], None)
+            .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),

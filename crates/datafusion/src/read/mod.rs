@@ -17,7 +17,5 @@
 
 pub(crate) mod parquet_scan;
 pub(crate) mod predicate;
-pub(crate) mod scan;
 
 pub use predicate::convert_filters_to_predicate;
-pub use scan::{IcebergDataSource, IcebergDataSourceBuilder};
