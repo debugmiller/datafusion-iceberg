@@ -33,6 +33,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayFormatType, Partitioning};
 use datafusion::prelude::Expr;
 use futures::{Stream, TryStreamExt};
+use iceberg::arrow::ArrowReaderOptions;
 use iceberg::expr::Predicate;
 use iceberg::table::Table;
 
@@ -123,8 +124,8 @@ impl IcebergDataSourceBuilder {
     /// Returns only the columns of the schema at these indices, or all of them
     /// if `None` (the default). Indices are into the schema passed to
     /// [`IcebergDataSource::builder`].
-    pub fn with_projection(mut self, projection: Option<&Vec<usize>>) -> Self {
-        self.projection = projection.cloned();
+    pub fn with_projection(mut self, projection: Option<&[usize]>) -> Self {
+        self.projection = projection.map(<[usize]>::to_vec);
         self
     }
 
@@ -287,14 +288,14 @@ async fn get_batch_stream(
     if let Some(predicate) = predicate {
         scan_builder = scan_builder.with_filter(predicate);
     }
-    let table_scan = scan_builder
+    let table_scan = scan_builder.build().map_err(to_datafusion_error)?;
+    let options = ArrowReaderOptions::builder()
         .with_row_selection_enabled(enable_page_index)
-        .with_batch_size(Some(batch_size))
-        .build()
-        .map_err(to_datafusion_error)?;
+        .with_batch_size(batch_size)
+        .build();
 
     let stream = table_scan
-        .to_arrow()
+        .to_arrow(options)
         .await
         .map_err(to_datafusion_error)?
         .map_err(to_datafusion_error);
