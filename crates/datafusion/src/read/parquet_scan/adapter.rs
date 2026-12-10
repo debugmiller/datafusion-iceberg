@@ -130,10 +130,9 @@ impl IcebergPhysicalExprAdapter {
         };
         match &self.plan.columns()[plan_index] {
             ColumnSource::PassThrough { source_index } => Ok(cast(*source_index)),
-            ColumnSource::Promote {
-                plan: PromotePlan::PassThrough | PromotePlan::Cast(_),
-                source_index,
-            } => Ok(cast(*source_index)),
+            ColumnSource::Promote { plan, source_index } if plan.is_cast() => {
+                Ok(cast(*source_index))
+            }
             ColumnSource::Promote { source_index, .. } => Ok(Arc::new(PromoteExpr {
                 source: physical_column(*source_index),
                 plan: Arc::clone(&self.plan),
