@@ -55,10 +55,9 @@ impl IcebergStaticTableProvider {
     ///
     /// Uses the table's current snapshot for all queries. Does not support write operations.
     pub fn try_new_from_table(table: Table) -> Result<Self> {
-        let schema = Arc::new(
-            schema_to_arrow_schema(table.metadata().current_schema())
-                .map_err(to_datafusion_error)?,
-        );
+        let schema = schema_to_arrow_schema(table.metadata().current_schema())
+            .map_err(to_datafusion_error)?;
+        let schema = Arc::new(bench_string_types(schema));
         Ok(IcebergStaticTableProvider {
             table,
             snapshot_id: None,
@@ -359,4 +358,36 @@ mod tests {
         .unwrap();
         static_table.into_table()
     }
+}
+
+/// Bench only: `ICEBERG_DICT_COLUMNS` lists top-level string columns to read as
+/// `Dictionary(Int32, Utf8)`, or is `*view*` to read every top-level string as `Utf8View`.
+fn bench_string_types(
+    schema: datafusion::arrow::datatypes::Schema,
+) -> datafusion::arrow::datatypes::Schema {
+    use datafusion::arrow::datatypes::{DataType, Schema};
+    let Ok(columns) = std::env::var("ICEBERG_DICT_COLUMNS") else {
+        return schema;
+    };
+    if columns.is_empty() {
+        return schema;
+    }
+    let columns: Vec<&str> = columns.split(',').collect();
+    let fields: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let data_type = if columns == ["*view*"]
+                && field.data_type() == &DataType::Utf8
+            {
+                DataType::Utf8View
+            } else if columns.contains(&field.name().as_str()) {
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+            } else {
+                return Arc::clone(field);
+            };
+            Arc::new(field.as_ref().clone().with_data_type(data_type))
+        })
+        .collect();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
 }
