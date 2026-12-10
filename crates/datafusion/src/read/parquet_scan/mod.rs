@@ -58,7 +58,6 @@ use datafusion::error::Result;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr;
 use futures::TryStreamExt;
-use iceberg::Runtime;
 use iceberg::arrow::delete_file_loader::DeleteLoader;
 use iceberg::arrow::{CachingDeleteFileLoader, constants_map};
 use iceberg::delete_vector::DeleteVector;
@@ -123,13 +122,23 @@ pub(crate) async fn parquet_scan(
         .try_collect()
         .await
         .map_err(to_datafusion_error)?;
-    parquet_scan_of_tasks(state, table.file_io(), schema, tasks, projection, limit).await
+    parquet_scan_of_tasks(
+        state,
+        table.file_io(),
+        table.delete_loader(),
+        schema,
+        tasks,
+        projection,
+        limit,
+    )
+    .await
 }
 
 /// Plans a scan of `tasks`, as [`parquet_scan`] does.
 async fn parquet_scan_of_tasks(
     state: &dyn Session,
     file_io: &FileIO,
+    delete_loader: CachingDeleteFileLoader,
     schema: &ArrowSchemaRef,
     tasks: Vec<FileScanTask>,
     projection: Option<&[usize]>,
@@ -147,11 +156,6 @@ async fn parquet_scan_of_tasks(
     }
 
     let concurrency = state.config().target_partitions().max(1);
-    let delete_loader = CachingDeleteFileLoader::new(
-        file_io.clone(),
-        concurrency,
-        Runtime::try_current().map_err(to_datafusion_error)?,
-    );
     let equality_ids = equality_field_ids(&tasks);
     let has_equality_deletes = !equality_ids.is_empty();
 
@@ -249,9 +253,8 @@ async fn parquet_scan_of_tasks(
     Ok(Arc::new(EqualityDeleteExec::try_new(
         scan,
         (0..requested.len()).collect(),
-        file_io.clone(),
+        delete_loader,
         tasks,
-        concurrency,
     )?))
 }
 
@@ -382,11 +385,12 @@ mod tests {
     use datafusion::arrow::datatypes::{Fields, Schema as ArrowSchema};
     use datafusion::physical_plan::collect;
     use datafusion::prelude::SessionContext;
+    use iceberg::TableIdent;
     use iceberg::arrow::schema_to_arrow_schema;
     use iceberg::scan::FileScanTaskDeleteFile;
     use iceberg::spec::{
-        Literal, NestedField, PartitionSpec, PrimitiveType, Schema, SchemaRef, Struct,
-        StructType, Transform, Type,
+        FormatVersion, Literal, NestedField, PartitionSpec, PrimitiveType, Schema,
+        SchemaRef, SortOrder, Struct, StructType, TableMetadataBuilder, Transform, Type,
     };
     use parquet::arrow::ArrowWriter;
 
@@ -452,6 +456,29 @@ mod tests {
             .unwrap()
     }
 
+    fn delete_loader() -> CachingDeleteFileLoader {
+        let metadata = TableMetadataBuilder::new(
+            Schema::builder().build().unwrap(),
+            PartitionSpec::unpartition_spec(),
+            SortOrder::unsorted_order(),
+            "/unused".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        Table::builder()
+            .metadata(metadata)
+            .identifier(TableIdent::from_strs(["ns", "t"]).unwrap())
+            .file_io(FileIO::new_with_fs())
+            .runtime(iceberg::Runtime::try_current().unwrap())
+            .build()
+            .unwrap()
+            .delete_loader()
+    }
+
     async fn scan(
         schema: &SchemaRef,
         tasks: Vec<FileScanTask>,
@@ -462,6 +489,7 @@ mod tests {
         let plan = parquet_scan_of_tasks(
             &ctx.state(),
             &FileIO::new_with_fs(),
+            delete_loader(),
             &arrow_schema,
             tasks,
             projection,
@@ -672,6 +700,107 @@ mod tests {
                 1,
             )])),
             vec![Arc::new(Int64Array::from(vec![0, 3, 10, 11])) as ArrayRef],
+        )
+        .unwrap();
+        assert_eq!(batch, expected);
+    }
+
+    #[tokio::test]
+    async fn drops_rows_matching_equality_deletes_of_nested_field_in_either_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = format!("{}/data.parquet", dir.path().display());
+        let nested_path = format!("{}/nested.parquet", dir.path().display());
+        let flat_path = format!("{}/flat.parquet", dir.path().display());
+
+        let struct_fields = Fields::from(vec![field("a", DataType::Int32, true, 3)]);
+        let s_field = field("s", DataType::Struct(struct_fields.clone()), true, 2);
+        let data_size = write_parquet(
+            &data_path,
+            &RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    field("id", DataType::Int64, false, 1),
+                    s_field.clone(),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
+                    Arc::new(StructArray::new(
+                        struct_fields.clone(),
+                        vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef],
+                        Some(vec![true, true, true, false, true].into()),
+                    )),
+                ],
+            )
+            .unwrap(),
+        );
+        let nested_size = write_parquet(
+            &nested_path,
+            &RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![s_field])),
+                vec![Arc::new(StructArray::new(
+                    struct_fields,
+                    vec![Arc::new(Int32Array::from(vec![2])) as ArrayRef],
+                    None,
+                )) as ArrayRef],
+            )
+            .unwrap(),
+        );
+        let flat_size = write_parquet(
+            &flat_path,
+            &RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![field("a", DataType::Int32, true, 3)])),
+                vec![Arc::new(Int32Array::from(vec![5])) as ArrayRef],
+            )
+            .unwrap(),
+        );
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))
+                        .into(),
+                    NestedField::optional(
+                        2,
+                        "s",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(
+                                3,
+                                "a",
+                                Type::Primitive(PrimitiveType::Int),
+                            )
+                            .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let deletes = vec![
+            delete_file(
+                &nested_path,
+                nested_size,
+                DataContentType::EqualityDeletes,
+                Some(vec![3]),
+            ),
+            delete_file(
+                &flat_path,
+                flat_size,
+                DataContentType::EqualityDeletes,
+                Some(vec![3]),
+            ),
+        ];
+        let tasks = vec![data_task(&data_path, data_size, &schema, deletes)];
+
+        let batch = scan(&schema, tasks, Some(&[0])).await;
+
+        let expected = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field(
+                "id",
+                DataType::Int64,
+                false,
+                1,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![0, 2, 3])) as ArrayRef],
         )
         .unwrap();
         assert_eq!(batch, expected);

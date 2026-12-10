@@ -63,7 +63,9 @@ impl PhysicalExprAdapterFactory for IcebergPhysicalExprAdapterFactory {
         logical_file_schema: ArrowSchemaRef,
         physical_file_schema: ArrowSchemaRef,
     ) -> Result<Arc<dyn PhysicalExprAdapter>> {
-        let plan = FileColumnPlan::try_new(&self.template, &physical_file_schema)
+        let plan = self
+            .template
+            .column_plan(&physical_file_schema)
             .map_err(to_datafusion_error)?;
         let plan_index_by_field_id = plan
             .output_schema()
@@ -129,10 +131,10 @@ impl IcebergPhysicalExprAdapter {
             }
         };
         match &self.plan.columns()[plan_index] {
-            ColumnSource::PassThrough { source_index } => Ok(cast(*source_index)),
-            ColumnSource::Promote { plan, source_index } if plan.is_cast() => {
-                Ok(cast(*source_index))
-            }
+            ColumnSource::PassThrough { source_index, .. } => Ok(cast(*source_index)),
+            ColumnSource::Promote {
+                plan, source_index, ..
+            } if plan.is_cast() => Ok(cast(*source_index)),
             ColumnSource::Promote { source_index, .. } => Ok(Arc::new(PromoteExpr {
                 source: physical_column(*source_index),
                 plan: Arc::clone(&self.plan),

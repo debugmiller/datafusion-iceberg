@@ -42,12 +42,10 @@ use datafusion::physical_plan::{
     PlanProperties,
 };
 use futures::{StreamExt, TryStreamExt};
-use iceberg::Runtime;
 use iceberg::arrow::CachingDeleteFileLoader;
 use iceberg::arrow::delete_file_loader::DeleteLoader;
-use iceberg::io::FileIO;
 use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
-use iceberg::spec::{DataContentType, Schema};
+use iceberg::spec::DataContentType;
 use tokio::sync::OnceCell;
 
 use crate::to_datafusion_error;
@@ -95,15 +93,13 @@ impl EqualityDeleteExec {
     pub(super) fn try_new(
         input: Arc<dyn ExecutionPlan>,
         output_columns: Vec<usize>,
-        file_io: FileIO,
+        loader: CachingDeleteFileLoader,
         tasks: Arc<[FileScanTask]>,
-        concurrency: usize,
     ) -> Result<Self> {
         let schema = Arc::new(input.schema().project(&output_columns)?);
         let deletes = Arc::new(EqualityDeletes {
-            file_io,
+            loader,
             tasks,
-            concurrency,
             input_schema: input.schema(),
             loaded: OnceCell::new(),
         });
@@ -210,9 +206,8 @@ impl ExecutionPlan for EqualityDeleteExec {
 
 #[derive(Debug)]
 struct EqualityDeletes {
-    file_io: FileIO,
+    loader: CachingDeleteFileLoader,
     tasks: Arc<[FileScanTask]>,
-    concurrency: usize,
     input_schema: ArrowSchemaRef,
     loaded: OnceCell<Arc<LoadedDeletes>>,
 }
@@ -226,9 +221,6 @@ impl EqualityDeletes {
     }
 
     async fn load(&self) -> Result<LoadedDeletes> {
-        let runtime = Runtime::try_current().map_err(to_datafusion_error)?;
-        let loader =
-            CachingDeleteFileLoader::new(self.file_io.clone(), self.concurrency, runtime);
         let mut keys: HashMap<Vec<i32>, Arc<KeyColumns>> = HashMap::new();
         let mut deleted: HashMap<(String, Vec<i32>), Arc<DeletedKeys>> = HashMap::new();
         let mut by_task = HashMap::new();
@@ -264,27 +256,12 @@ impl EqualityDeletes {
                         sets.push(Arc::clone(set));
                         continue;
                     }
-                    let projection = Arc::new(
-                        Schema::builder()
-                            .with_fields(
-                                ids.iter()
-                                    .map(|id| {
-                                        task.schema()
-                                            .field_by_id(*id)
-                                            .cloned()
-                                            .ok_or_else(|| {
-                                                exec_datafusion_err!(
-                                                    "no field with id {id}"
-                                                )
-                                            })
-                                    })
-                                    .collect::<Result<Vec<_>>>()?,
-                            )
-                            .build()
-                            .map_err(to_datafusion_error)?,
-                    );
-                    let batches = loader
-                        .load_equality_deletes(std::slice::from_ref(file), projection)
+                    let batches = self
+                        .loader
+                        .load_equality_deletes(
+                            std::slice::from_ref(file),
+                            task.schema_ref(),
+                        )
                         .await
                         .map_err(to_datafusion_error)?;
                     let set = Arc::new(key.deleted_keys(&batches)?);
@@ -323,6 +300,7 @@ struct TaskDeleteGroup {
 /// The columns of an equality delete key, and how to encode them as rows.
 #[derive(Debug)]
 struct KeyColumns {
+    field_ids: Vec<i32>,
     /// Paths into the input's columns, in field id order.
     paths: Vec<Vec<usize>>,
     types: Vec<DataType>,
@@ -357,6 +335,7 @@ impl KeyColumns {
         let converter =
             RowConverter::new(types.iter().cloned().map(SortField::new).collect())?;
         Ok(Self {
+            field_ids: field_ids.to_vec(),
             paths,
             types,
             converter,
@@ -364,15 +343,23 @@ impl KeyColumns {
     }
 
     /// The encoded keys of the rows in `batches`, read from a delete file
-    /// with one column per key field.
+    /// whose key fields are nested as in the table.
     fn deleted_keys(&self, batches: &[RecordBatch]) -> Result<DeletedKeys> {
         let mut keys = HashSet::new();
         for batch in batches {
-            let columns = batch
-                .columns()
+            let columns = self
+                .field_ids
                 .iter()
                 .zip(&self.types)
-                .map(|(column, data_type)| Ok(cast(column, data_type)?))
+                .map(|(id, data_type)| {
+                    let path =
+                        field_path(batch.schema().fields(), *id).ok_or_else(|| {
+                            exec_datafusion_err!(
+                                "equality delete batch has no field id {id}"
+                            )
+                        })?;
+                    Ok(cast(&column_at(batch, &path)?, data_type)?)
+                })
                 .collect::<Result<Vec<_>>>()?;
             let rows = self.converter.convert_columns(&columns)?;
             keys.extend(rows.iter().map(|row| Box::<[u8]>::from(row.as_ref())));
@@ -380,23 +367,24 @@ impl KeyColumns {
         Ok(keys)
     }
 
-    /// The key columns of `batch`. A field under a null struct reads as null.
     fn columns(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
         self.paths
             .iter()
-            .map(|path| {
-                let mut array = Arc::clone(batch.column(path[0]));
-                for &index in &path[1..] {
-                    let parent = array.as_struct();
-                    let child = parent.column(index);
-                    let nulls = NullBuffer::union(parent.nulls(), child.nulls());
-                    array =
-                        make_array(child.to_data().into_builder().nulls(nulls).build()?);
-                }
-                Ok(array)
-            })
+            .map(|path| column_at(batch, path))
             .collect()
     }
+}
+
+/// The column of `batch` at `path`. A field under a null struct reads as null.
+fn column_at(batch: &RecordBatch, path: &[usize]) -> Result<ArrayRef> {
+    let mut array = Arc::clone(batch.column(path[0]));
+    for &index in &path[1..] {
+        let parent = array.as_struct();
+        let child = parent.column(index);
+        let nulls = NullBuffer::union(parent.nulls(), child.nulls());
+        array = make_array(child.to_data().into_builder().nulls(nulls).build()?);
+    }
+    Ok(array)
 }
 
 impl LoadedDeletes {
