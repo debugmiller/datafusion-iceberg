@@ -14,7 +14,10 @@ use iceberg::table::StaticTable;
 
 const QUERIES: &[(&str, &str)] = &[
     ("count", "SELECT COUNT(*) FROM t"),
-    ("distinct_event_name", "SELECT COUNT(DISTINCT event_name) FROM t"),
+    (
+        "distinct_event_name",
+        "SELECT COUNT(DISTINCT event_name) FROM t",
+    ),
     (
         "group_event_source",
         "SELECT event_source, COUNT(*) c FROM t GROUP BY event_source ORDER BY c DESC, event_source LIMIT 10",
@@ -75,9 +78,12 @@ async fn query(metadata: &str, runs: usize, only: Option<&str>) {
     let ctx = SessionContext::new_with_config(config);
     ctx.register_table(
         "t",
-        Arc::new(iceberg_datafusion::IcebergTableProvider::from_table(table, None).unwrap()),
+        Arc::new(
+            iceberg_datafusion::IcebergTableProvider::from_table(table, None).unwrap(),
+        ),
     )
     .unwrap();
+    let mut total = Duration::ZERO;
     for (name, sql) in QUERIES {
         if only.is_some_and(|only| only != *name) {
             continue;
@@ -93,7 +99,11 @@ async fn query(metadata: &str, runs: usize, only: Option<&str>) {
                 let text = pretty_format_batches(&batches).unwrap().to_string();
                 let mut hasher = DefaultHasher::new();
                 if *name == "limit_star" {
-                    batches.iter().map(|b| b.num_rows()).sum::<usize>().hash(&mut hasher);
+                    batches
+                        .iter()
+                        .map(|b| b.num_rows())
+                        .sum::<usize>()
+                        .hash(&mut hasher);
                 } else {
                     text.hash(&mut hasher);
                 }
@@ -104,12 +114,16 @@ async fn query(metadata: &str, runs: usize, only: Option<&str>) {
         }
         times.sort();
         let median = times[times.len() / 2];
+        total += median;
         let min = times[0];
         println!(
             "{name:<22} median {:>9.1} ms  min {:>9.1} ms  digest {digest:016x}",
             ms(median),
             ms(min)
         );
+    }
+    if only.is_none() {
+        println!("{:<22} {:>9.1} ms (sum of medians)", "total", ms(total));
     }
 }
 
@@ -123,5 +137,9 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(query(&args[2], args[3].parse().unwrap(), args.get(4).map(String::as_str)));
+    runtime.block_on(query(
+        &args[2],
+        args[3].parse().unwrap(),
+        args.get(4).map(String::as_str),
+    ));
 }
