@@ -281,7 +281,7 @@ async fn test_table_projection() -> Result<(), Box<dyn Error>> {
     // the first row is logical_plan, the second row is physical_plan
     assert!(
         s.value(1)
-            .contains("DataSourceExec: format=iceberg, projection=[foo1, foo2, foo3]")
+            .contains("projection=[foo1, foo2, foo3], file_type=parquet")
     );
 
     // datafusion doesn't support query foo3.s_foo1, use foo3 instead
@@ -303,7 +303,7 @@ async fn test_table_projection() -> Result<(), Box<dyn Error>> {
     assert_eq!(2, s.len());
     assert!(
         s.value(1)
-            .contains("DataSourceExec: format=iceberg, projection=[foo1, foo3]")
+            .contains("projection=[foo1, foo3], file_type=parquet")
     );
 
     Ok(())
@@ -350,7 +350,7 @@ async fn test_table_predict_pushdown() -> Result<(), Box<dyn Error>> {
         .unwrap();
     assert_eq!(2, s.len());
     // the first row is logical_plan, the second row is physical_plan
-    let expected = "predicate=(foo > 1) OR (bar IS NULL)";
+    let expected = "predicate=foo@0 > 1 AND character_length(bar@1) = 1 OR bar@1 IS NULL";
     assert!(s.value(1).trim().contains(expected));
     Ok(())
 }
