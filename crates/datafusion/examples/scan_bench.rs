@@ -241,7 +241,7 @@ async fn query(metadata: &str, runs: usize, only: Option<&str>) {
     .await
     .unwrap()
     .into_table();
-    let mut config = SessionConfig::new();
+    let mut config = SessionConfig::from_env().unwrap();
     if let Ok(partitions) = std::env::var("TARGET_PARTITIONS") {
         config = config.with_target_partitions(partitions.parse().unwrap());
     }
