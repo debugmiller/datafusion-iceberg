@@ -225,6 +225,16 @@ async fn parquet_scan_of_tasks(
         (TableSchema::from(Arc::clone(schema)), requested.clone())
     };
 
+    // Deletes and filters only remove rows, so this is an upper bound. Join
+    // selection needs it to build its hash table from the smaller side.
+    let num_rows = tasks
+        .iter()
+        .map(|task| task.record_count().map(|rows| rows as usize))
+        .sum::<Option<usize>>()
+        .map_or(Precision::Absent, Precision::Inexact);
+    let statistics =
+        Statistics::new_unknown(table_schema.table_schema()).with_num_rows(num_rows);
+
     let tasks: Arc<[FileScanTask]> = tasks.into();
     let parquet_options = TableParquetOptions {
         global: state.config_options().execution.parquet.clone(),
@@ -239,6 +249,7 @@ async fn parquet_scan_of_tasks(
     let config =
         FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
             .with_file_groups(file_groups(files, concurrency))
+            .with_statistics(statistics)
             .with_projection_indices(Some(scan_projection))?
             // A limit below the delete filter would stop before enough rows survive it.
             .with_limit(if has_equality_deletes { None } else { limit })
@@ -385,7 +396,7 @@ mod tests {
     use datafusion::arrow::compute::concat_batches;
     use datafusion::arrow::datatypes::{Fields, Schema as ArrowSchema};
     use datafusion::physical_plan::ExecutionPlanProperties;
-    use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::{StatisticsArgs, StatisticsContext, collect};
     use datafusion::prelude::{SessionConfig, SessionContext};
     use iceberg::TableIdent;
     use iceberg::arrow::schema_to_arrow_schema;
@@ -502,6 +513,65 @@ mod tests {
         let output_schema = plan.schema();
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
         concat_batches(&output_schema, &batches).unwrap()
+    }
+
+    #[tokio::test]
+    async fn estimates_row_count_from_task_record_counts() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let task = |path: &str, rows: Option<u64>| {
+            FileScanTask::builder()
+                .with_file_size_in_bytes(100)
+                .with_start(0)
+                .with_length(100)
+                .with_record_count(rows)
+                .with_data_file_path(path.to_string())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(Arc::clone(&schema))
+                .with_project_field_ids(vec![1])
+                .with_case_sensitive(true)
+                .build()
+                .unwrap()
+        };
+        let ctx = SessionContext::new();
+        let num_rows = async |tasks| {
+            let plan = parquet_scan_of_tasks(
+                &ctx.state(),
+                &FileIO::new_with_fs(),
+                delete_loader(),
+                &arrow_schema,
+                tasks,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            StatisticsContext::new()
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+                .unwrap()
+                .num_rows
+        };
+
+        assert_eq!(
+            num_rows(vec![
+                task("/a.parquet", Some(3)),
+                task("/b.parquet", Some(4))
+            ])
+            .await,
+            Precision::Inexact(7)
+        );
+        assert_eq!(
+            num_rows(vec![task("/a.parquet", Some(3)), task("/b.parquet", None)]).await,
+            Precision::Absent
+        );
     }
 
     #[tokio::test]
