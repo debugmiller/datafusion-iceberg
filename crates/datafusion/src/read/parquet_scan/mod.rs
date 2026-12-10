@@ -378,13 +378,15 @@ mod tests {
     use std::collections::HashMap;
     use std::fs::File;
 
+    use datafusion::arrow::array::AsArray;
     use datafusion::arrow::array::{
         ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
     };
     use datafusion::arrow::compute::concat_batches;
     use datafusion::arrow::datatypes::{Fields, Schema as ArrowSchema};
+    use datafusion::physical_plan::ExecutionPlanProperties;
     use datafusion::physical_plan::collect;
-    use datafusion::prelude::SessionContext;
+    use datafusion::prelude::{SessionConfig, SessionContext};
     use iceberg::TableIdent;
     use iceberg::arrow::schema_to_arrow_schema;
     use iceberg::scan::FileScanTaskDeleteFile;
@@ -500,6 +502,117 @@ mod tests {
         let output_schema = plan.schema();
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
         concat_batches(&output_schema, &batches).unwrap()
+    }
+
+    #[tokio::test]
+    async fn applies_position_deletes_to_a_file_split_across_partitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = format!("{}/data.parquet", dir.path().display());
+        let deletes_path = format!("{}/deletes.parquet", dir.path().display());
+
+        let rows = 20_000i64;
+        let data_schema = Arc::new(ArrowSchema::new(vec![field(
+            "id",
+            DataType::Int64,
+            false,
+            1,
+        )]));
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1_000))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            File::create(&data_path).unwrap(),
+            Arc::clone(&data_schema),
+            Some(props),
+        )
+        .unwrap();
+        writer
+            .write(
+                &RecordBatch::try_new(
+                    Arc::clone(&data_schema),
+                    vec![Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let data_size = std::fs::metadata(&data_path).unwrap().len();
+
+        let deleted: Vec<i64> = (0..rows)
+            .filter(|pos| pos % 997 == 3 || *pos == rows - 1)
+            .collect();
+        let deletes_size = write_parquet(
+            &deletes_path,
+            &RecordBatch::try_new(
+                Arc::new(ArrowSchema::new(vec![
+                    field("file_path", DataType::Utf8, false, 2147483546),
+                    field("pos", DataType::Int64, false, 2147483545),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(vec![data_path.as_str(); deleted.len()]))
+                        as ArrayRef,
+                    Arc::new(Int64Array::from(deleted.clone())),
+                ],
+            )
+            .unwrap(),
+        );
+
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let task = data_task(
+            &data_path,
+            data_size,
+            &schema,
+            vec![delete_file(
+                &deletes_path,
+                deletes_size,
+                DataContentType::PositionDeletes,
+                None,
+            )],
+        );
+
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let mut config = SessionConfig::new().with_target_partitions(4);
+        config.options_mut().optimizer.repartition_file_min_size = 0;
+        let ctx = SessionContext::new_with_config(config);
+        let plan = parquet_scan_of_tasks(
+            &ctx.state(),
+            &FileIO::new_with_fs(),
+            delete_loader(),
+            &arrow_schema,
+            vec![task],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let plan = plan
+            .repartitioned(4, ctx.state().config_options())
+            .unwrap()
+            .expect("the file is split across partitions");
+        assert_eq!(plan.output_partitioning().partition_count(), 4);
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+
+        let expected: Vec<i64> = (0..rows).filter(|pos| !deleted.contains(pos)).collect();
+        assert_eq!(ids, expected);
     }
 
     #[tokio::test]
