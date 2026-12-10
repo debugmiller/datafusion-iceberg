@@ -1,84 +1,84 @@
 == upstream main, target_partitions=1
-count                  median      18.1 ms  min      17.6 ms  digest cc06dc0a90680d37
-distinct_event_name    median     166.3 ms  min     165.1 ms  digest f66b5e8be4de250f
-group_event_source     median     163.5 ms  min     161.8 ms  digest d62651f42f9bd65b
-group_region_event     median     374.0 ms  min     366.6 ms  digest b6e423dff71ff0ee
-filter_error_code      median      61.4 ms  min      60.9 ms  digest da9e1c15a02614c8
-time_range             median       6.8 ms  min       6.3 ms  digest 5bda5185f0845eab
-topk_latest            median     519.8 ms  min     508.2 ms  digest e68ce7865a23a995
-wide_strings           median     914.9 ms  min     911.1 ms  digest 78ccc718903e56dd
-nested_group           median     527.9 ms  min     519.3 ms  digest 0d42b8ed24bb0f0d
-limit_star             median      10.3 ms  min       9.9 ms  digest ee4a2cc9e1a0a487
-like_user_agent        median     129.3 ms  min     128.1 ms  digest 8fb3333bd60ab998
-join_dynamic_filter    median     125.7 ms  min     125.1 ms  digest 5600c7f8a01f6008
-total                     3018.1 ms (sum of medians)
+count                  median      19.0 ms  min      18.9 ms  digest cc06dc0a90680d37
+distinct_event_name    median     167.6 ms  min     165.7 ms  digest f66b5e8be4de250f
+group_event_source     median     165.0 ms  min     161.4 ms  digest d62651f42f9bd65b
+group_region_event     median     366.9 ms  min     363.2 ms  digest b6e423dff71ff0ee
+filter_error_code      median      62.9 ms  min      62.7 ms  digest da9e1c15a02614c8
+time_range             median       6.7 ms  min       6.5 ms  digest 5bda5185f0845eab
+topk_latest            median     538.3 ms  min     505.1 ms  digest e68ce7865a23a995
+wide_strings           median     911.4 ms  min     906.3 ms  digest 78ccc718903e56dd
+nested_group           median     523.1 ms  min     513.3 ms  digest 0d42b8ed24bb0f0d
+limit_star             median       9.3 ms  min       9.2 ms  digest ee4a2cc9e1a0a487
+like_user_agent        median     128.0 ms  min     119.9 ms  digest 8fb3333bd60ab998
+join_dynamic_filter    median     117.1 ms  min     115.5 ms  digest 5600c7f8a01f6008
+total                     3015.5 ms (sum of medians)
 == new scan, target_partitions=1
-count                  median      14.4 ms  min      14.3 ms  digest cc06dc0a90680d37
-distinct_event_name    median     164.5 ms  min     163.4 ms  digest f66b5e8be4de250f
-group_event_source     median     161.7 ms  min     157.6 ms  digest d62651f42f9bd65b
-group_region_event     median     375.5 ms  min     371.4 ms  digest b6e423dff71ff0ee
-filter_error_code      median      46.5 ms  min      45.6 ms  digest da9e1c15a02614c8
-time_range             median       8.7 ms  min       8.2 ms  digest 5bda5185f0845eab
-topk_latest            median     240.6 ms  min     239.2 ms  digest e68ce7865a23a995
-wide_strings           median     925.6 ms  min     917.5 ms  digest 78ccc718903e56dd
-nested_group           median     162.6 ms  min     161.6 ms  digest 0d42b8ed24bb0f0d
-limit_star             median      12.8 ms  min      12.5 ms  digest ee4a2cc9e1a0a487
-like_user_agent        median     129.6 ms  min     127.9 ms  digest 8fb3333bd60ab998
-join_dynamic_filter    median     152.6 ms  min     151.3 ms  digest 5600c7f8a01f6008
-total                     2395.2 ms (sum of medians)
+count                  median      13.8 ms  min      12.9 ms  digest cc06dc0a90680d37
+distinct_event_name    median     152.7 ms  min     151.9 ms  digest f66b5e8be4de250f
+group_event_source     median     151.5 ms  min     149.6 ms  digest d62651f42f9bd65b
+group_region_event     median     357.2 ms  min     352.1 ms  digest b6e423dff71ff0ee
+filter_error_code      median      44.3 ms  min      42.6 ms  digest da9e1c15a02614c8
+time_range             median       7.5 ms  min       7.4 ms  digest 5bda5185f0845eab
+topk_latest            median     225.1 ms  min     223.2 ms  digest e68ce7865a23a995
+wide_strings           median     892.7 ms  min     863.2 ms  digest 78ccc718903e56dd
+nested_group           median     152.3 ms  min     151.5 ms  digest 0d42b8ed24bb0f0d
+limit_star             median      12.0 ms  min      11.8 ms  digest ee4a2cc9e1a0a487
+like_user_agent        median     120.5 ms  min     119.7 ms  digest 8fb3333bd60ab998
+join_dynamic_filter    median     124.4 ms  min     122.8 ms  digest 5600c7f8a01f6008
+total                     2254.0 ms (sum of medians)
 == new scan + dictionaries, target_partitions=1
-count                  median      15.0 ms  min      14.5 ms  digest cc06dc0a90680d37
-distinct_event_name    median      79.7 ms  min      79.1 ms  digest f66b5e8be4de250f
-group_event_source     median      97.6 ms  min      95.6 ms  digest d62651f42f9bd65b
-group_region_event     median     122.5 ms  min     121.8 ms  digest b6e423dff71ff0ee
-filter_error_code      median      34.5 ms  min      34.3 ms  digest da9e1c15a02614c8
-time_range             median       8.5 ms  min       7.8 ms  digest 5bda5185f0845eab
-topk_latest            median     228.9 ms  min     227.1 ms  digest e68ce7865a23a995
-wide_strings           median     926.4 ms  min     923.6 ms  digest 78ccc718903e56dd
-nested_group           median     164.1 ms  min     163.0 ms  digest 0d42b8ed24bb0f0d
-limit_star             median      12.9 ms  min      12.5 ms  digest ee4a2cc9e1a0a487
-like_user_agent        median     131.3 ms  min     129.8 ms  digest 8fb3333bd60ab998
-join_dynamic_filter    median      64.7 ms  min      64.2 ms  digest 5600c7f8a01f6008
-total                     1886.1 ms (sum of medians)
+count                  median      13.7 ms  min      13.4 ms  digest cc06dc0a90680d37
+distinct_event_name    median      76.6 ms  min      74.0 ms  digest f66b5e8be4de250f
+group_event_source     median      89.4 ms  min      88.6 ms  digest d62651f42f9bd65b
+group_region_event     median     115.3 ms  min     113.5 ms  digest b6e423dff71ff0ee
+filter_error_code      median      34.1 ms  min      33.1 ms  digest da9e1c15a02614c8
+time_range             median       8.0 ms  min       7.7 ms  digest 5bda5185f0845eab
+topk_latest            median     218.2 ms  min     213.2 ms  digest e68ce7865a23a995
+wide_strings           median     883.2 ms  min     868.2 ms  digest 78ccc718903e56dd
+nested_group           median     154.0 ms  min     151.7 ms  digest 0d42b8ed24bb0f0d
+limit_star             median      12.1 ms  min      12.0 ms  digest ee4a2cc9e1a0a487
+like_user_agent        median     121.9 ms  min     121.5 ms  digest 8fb3333bd60ab998
+join_dynamic_filter    median      51.3 ms  min      51.0 ms  digest 5600c7f8a01f6008
+total                     1777.9 ms (sum of medians)
 == upstream main, target_partitions=default
-count                  median       4.8 ms  min       4.6 ms  digest cc06dc0a90680d37
-distinct_event_name    median      25.7 ms  min      25.0 ms  digest f66b5e8be4de250f
-group_event_source     median      24.9 ms  min      24.5 ms  digest d62651f42f9bd65b
-group_region_event     median      53.9 ms  min      53.5 ms  digest b6e423dff71ff0ee
-filter_error_code      median      10.5 ms  min      10.2 ms  digest da9e1c15a02614c8
-time_range             median       3.0 ms  min       2.6 ms  digest 5bda5185f0845eab
-topk_latest            median      80.5 ms  min      78.5 ms  digest e68ce7865a23a995
-wide_strings           median     172.7 ms  min     166.1 ms  digest 78ccc718903e56dd
-nested_group           median      82.2 ms  min      82.1 ms  digest 0d42b8ed24bb0f0d
-limit_star             median      14.6 ms  min      13.1 ms  digest ee4a2cc9e1a0a487
-like_user_agent        median      22.5 ms  min      22.1 ms  digest 8fb3333bd60ab998
-join_dynamic_filter    median      20.3 ms  min      20.0 ms  digest 5600c7f8a01f6008
-total                      515.4 ms (sum of medians)
+count                  median       4.5 ms  min       4.3 ms  digest cc06dc0a90680d37
+distinct_event_name    median      23.7 ms  min      23.5 ms  digest f66b5e8be4de250f
+group_event_source     median      23.8 ms  min      23.3 ms  digest d62651f42f9bd65b
+group_region_event     median      50.9 ms  min      50.0 ms  digest b6e423dff71ff0ee
+filter_error_code      median       9.9 ms  min       9.8 ms  digest da9e1c15a02614c8
+time_range             median       2.8 ms  min       2.5 ms  digest 5bda5185f0845eab
+topk_latest            median      69.7 ms  min      68.7 ms  digest e68ce7865a23a995
+wide_strings           median     158.2 ms  min     151.1 ms  digest 78ccc718903e56dd
+nested_group           median      76.4 ms  min      75.1 ms  digest 0d42b8ed24bb0f0d
+limit_star             median      13.4 ms  min      12.2 ms  digest ee4a2cc9e1a0a487
+like_user_agent        median      20.2 ms  min      20.1 ms  digest 8fb3333bd60ab998
+join_dynamic_filter    median      18.7 ms  min      18.5 ms  digest 5600c7f8a01f6008
+total                      472.2 ms (sum of medians)
 == new scan, target_partitions=default
-count                  median       5.0 ms  min       4.7 ms  digest cc06dc0a90680d37
-distinct_event_name    median      26.3 ms  min      25.9 ms  digest f66b5e8be4de250f
-group_event_source     median      26.0 ms  min      25.5 ms  digest d62651f42f9bd65b
-group_region_event     median      55.2 ms  min      54.4 ms  digest b6e423dff71ff0ee
-filter_error_code      median       9.6 ms  min       9.4 ms  digest da9e1c15a02614c8
-time_range             median       4.1 ms  min       3.8 ms  digest 5bda5185f0845eab
-topk_latest            median      27.3 ms  min      25.2 ms  digest e68ce7865a23a995
-wide_strings           median     172.1 ms  min     168.0 ms  digest 78ccc718903e56dd
-nested_group           median      25.3 ms  min      24.9 ms  digest 0d42b8ed24bb0f0d
-limit_star             median      12.7 ms  min      10.2 ms  digest ee4a2cc9e1a0a487
-like_user_agent        median      23.4 ms  min      23.0 ms  digest 8fb3333bd60ab998
-join_dynamic_filter    median      23.4 ms  min      23.2 ms  digest 5600c7f8a01f6008
-total                      410.5 ms (sum of medians)
+count                  median       4.4 ms  min       4.2 ms  digest cc06dc0a90680d37
+distinct_event_name    median      25.3 ms  min      25.2 ms  digest f66b5e8be4de250f
+group_event_source     median      24.2 ms  min      23.9 ms  digest d62651f42f9bd65b
+group_region_event     median      52.0 ms  min      50.2 ms  digest b6e423dff71ff0ee
+filter_error_code      median       8.6 ms  min       8.5 ms  digest da9e1c15a02614c8
+time_range             median       3.5 ms  min       3.4 ms  digest 5bda5185f0845eab
+topk_latest            median      26.4 ms  min      25.1 ms  digest e68ce7865a23a995
+wide_strings           median     157.3 ms  min     152.9 ms  digest 78ccc718903e56dd
+nested_group           median      23.9 ms  min      23.2 ms  digest 0d42b8ed24bb0f0d
+limit_star             median      11.4 ms  min      10.3 ms  digest ee4a2cc9e1a0a487
+like_user_agent        median      21.4 ms  min      21.1 ms  digest 8fb3333bd60ab998
+join_dynamic_filter    median      21.8 ms  min      21.5 ms  digest 5600c7f8a01f6008
+total                      380.2 ms (sum of medians)
 == new scan + dictionaries, target_partitions=default
-count                  median       5.0 ms  min       4.8 ms  digest cc06dc0a90680d37
-distinct_event_name    median      14.7 ms  min      14.3 ms  digest f66b5e8be4de250f
-group_event_source     median      17.1 ms  min      16.6 ms  digest d62651f42f9bd65b
-group_region_event     median      22.4 ms  min      22.0 ms  digest b6e423dff71ff0ee
-filter_error_code      median       9.3 ms  min       9.1 ms  digest da9e1c15a02614c8
-time_range             median       4.1 ms  min       3.8 ms  digest 5bda5185f0845eab
-topk_latest            median      26.4 ms  min      24.8 ms  digest e68ce7865a23a995
-wide_strings           median     176.6 ms  min     171.8 ms  digest 78ccc718903e56dd
-nested_group           median      26.2 ms  min      25.8 ms  digest 0d42b8ed24bb0f0d
-limit_star             median      14.4 ms  min      11.1 ms  digest ee4a2cc9e1a0a487
-like_user_agent        median      24.1 ms  min      23.4 ms  digest 8fb3333bd60ab998
-join_dynamic_filter    median      12.9 ms  min      12.8 ms  digest 5600c7f8a01f6008
-total                      353.2 ms (sum of medians)
+count                  median       4.6 ms  min       4.3 ms  digest cc06dc0a90680d37
+distinct_event_name    median      13.8 ms  min      13.2 ms  digest f66b5e8be4de250f
+group_event_source     median      15.3 ms  min      14.9 ms  digest d62651f42f9bd65b
+group_region_event     median      20.1 ms  min      19.9 ms  digest b6e423dff71ff0ee
+filter_error_code      median       8.5 ms  min       7.7 ms  digest da9e1c15a02614c8
+time_range             median       3.6 ms  min       3.5 ms  digest 5bda5185f0845eab
+topk_latest            median      23.7 ms  min      23.1 ms  digest e68ce7865a23a995
+wide_strings           median     153.7 ms  min     150.7 ms  digest 78ccc718903e56dd
+nested_group           median      24.0 ms  min      23.2 ms  digest 0d42b8ed24bb0f0d
+limit_star             median      11.6 ms  min      10.0 ms  digest ee4a2cc9e1a0a487
+like_user_agent        median      21.7 ms  min      21.3 ms  digest 8fb3333bd60ab998
+join_dynamic_filter    median      12.0 ms  min      11.6 ms  digest 5600c7f8a01f6008
+total                      312.5 ms (sum of medians)

@@ -3,17 +3,17 @@
 This compares two ways DataFusion can scan an Iceberg table:
 
 - **Upstream `main`**: [apache/datafusion-iceberg@40c385a](https://github.com/apache/datafusion-iceberg/commit/40c385a). The scan reads data files through iceberg-rust's `ArrowReader` (iceberg-rust pinned at `90e454aa`). It uses the default lazy file planning.
-- **New scan**: [debugmiller/datafusion-iceberg `parquet-source-scan`](https://github.com/debugmiller/datafusion-iceberg/tree/parquet-source-scan) (`328faad`), built on [debugmiller/iceberg-rust `file-read-api`](https://github.com/debugmiller/iceberg-rust/tree/file-read-api) (`29afb61`). The scan is a `DataSourceExec` over DataFusion's own Parquet reader (`ParquetSource`), using iceberg-rust's `FileScanTask::column_plan` to map columns and `DeleteLoader` for deletes.
+- **New scan**: [debugmiller/datafusion-iceberg `parquet-source-scan`](https://github.com/debugmiller/datafusion-iceberg/tree/parquet-source-scan) (`b3c359d`), built on [debugmiller/iceberg-rust `file-read-api`](https://github.com/debugmiller/iceberg-rust/tree/file-read-api) (`29afb61`). The scan is a `DataSourceExec` over DataFusion's own Parquet reader (`ParquetSource`), using iceberg-rust's `FileScanTask::column_plan` to map columns and `DeleteLoader` for deletes.
 
 Both use DataFusion 56.0.0 and arrow/parquet 60.2.0. Each harness runs the same queries against the same table; only the table provider differs.
 
 ## Summary
 
-- **Single-threaded** (`target_partitions = 1`), the new scan runs the query set in 2.40 s against 3.02 s (sum of per-query medians).
-  - It is 3.2× faster on a group-by over a nested struct field and 2.2× faster on `ORDER BY … LIMIT`.
-  - It is 1.3× faster on a selective string filter, and about the same on plain scans and aggregations.
-  - It is slower on a hash join, a narrow time range and `SELECT * … LIMIT 10`.
-- **With default parallelism**, the totals are 0.41 s against 0.52 s.
+- **Single-threaded** (`target_partitions = 1`), the new scan runs the query set in 2.25 s against 3.02 s (sum of per-query medians).
+  - It is 3.4× faster on a group-by over a nested struct field and 2.4× faster on `ORDER BY … LIMIT`.
+  - It is 1.4× faster on a selective string filter, and within 10% on plain scans and aggregations.
+  - It is a few ms slower on a narrow time range and `SELECT * … LIMIT 10`, and 6% slower on a hash join, where the cost is DataFusion's join dynamic filter (see Notes).
+- **With default parallelism**, the totals are 0.38 s against 0.47 s.
 - **Reading seven low-cardinality string columns as dictionaries** makes distinct counts, group-bys and joins on them 1.7–3.1× faster single-threaded, and a filter on one of them 1.3× faster. This uses DataFusion's `enable_rle_to_dictionary` plus dictionary types in the table schema, and needs no change in iceberg-rust.
 - All 12 queries return identical results in all six configurations.
 
@@ -41,6 +41,8 @@ Both use DataFusion 56.0.0 and arrow/parquet 60.2.0. Each harness runs the same 
 - The first run's result is hashed (row count for `limit_star`), and the hashes match across all configurations.
 - `target_partitions = 1` runs the whole query on one thread for both scans. This compares the readers rather than how each splits work.
 - "Default" uses DataFusion's default `target_partitions`, which is 10 on this machine.
+- Differences under about 10% are within session-to-session variance: the same binaries on the same table vary that much between sessions, though far less between runs within one.
+- The new-scan harness reads DataFusion options from `DATAFUSION_*` environment variables, for example `DATAFUSION_OPTIMIZER_ENABLE_JOIN_DYNAMIC_FILTER_PUSHDOWN=false`.
 - "+ dictionaries" sets `datafusion.execution.parquet.enable_rle_to_dictionary = true`. It also declares `event_source`, `event_name`, `aws_region`, `error_code`, `event_type`, `event_version` and `recipient_account_id` as `Dictionary(Int32, Utf8)` in the provider's schema (`ICEBERG_DICT_COLUMNS`, bench only).
 
 ## Queries
@@ -68,37 +70,37 @@ Median ms. "Speedup" is upstream time divided by new-scan time.
 
 | Query | Upstream `main` | New scan | Speedup | New scan + dictionaries |
 |---|---:|---:|---:|---:|
-| count | 18.1 | 14.4 | 1.26× | 15.0 |
-| distinct_event_name | 166.3 | 164.5 | 1.01× | 79.7 |
-| group_event_source | 163.5 | 161.7 | 1.01× | 97.6 |
-| group_region_event | 374.0 | 375.5 | 1.00× | 122.5 |
-| filter_error_code | 61.4 | 46.5 | 1.32× | 34.5 |
-| time_range | 6.8 | 8.7 | 0.78× | 8.5 |
-| topk_latest | 519.8 | 240.6 | 2.16× | 228.9 |
-| wide_strings | 914.9 | 925.6 | 0.99× | 926.4 |
-| nested_group | 527.9 | 162.6 | 3.25× | 164.1 |
-| limit_star | 10.3 | 12.8 | 0.80× | 12.9 |
-| like_user_agent | 129.3 | 129.6 | 1.00× | 131.3 |
-| join_dynamic_filter | 125.7 | 152.6 | 0.82× | 64.7 |
-| **total** | **3018.1** | **2395.2** | **1.26×** | **1886.1** |
+| count | 19.0 | 13.8 | 1.38× | 13.7 |
+| distinct_event_name | 167.6 | 152.7 | 1.10× | 76.6 |
+| group_event_source | 165.0 | 151.5 | 1.09× | 89.4 |
+| group_region_event | 366.9 | 357.2 | 1.03× | 115.3 |
+| filter_error_code | 62.9 | 44.3 | 1.42× | 34.1 |
+| time_range | 6.7 | 7.5 | 0.89× | 8.0 |
+| topk_latest | 538.3 | 225.1 | 2.39× | 218.2 |
+| wide_strings | 911.4 | 892.7 | 1.02× | 883.2 |
+| nested_group | 523.1 | 152.3 | 3.43× | 154.0 |
+| limit_star | 9.3 | 12.0 | 0.78× | 12.1 |
+| like_user_agent | 128.0 | 120.5 | 1.06× | 121.9 |
+| join_dynamic_filter | 117.1 | 124.4 | 0.94× | 51.3 |
+| **total** | **3015.5** | **2254.0** | **1.34×** | **1777.9** |
 
 ### Default parallelism (10 partitions)
 
 | Query | Upstream `main` | New scan | Speedup | New scan + dictionaries |
 |---|---:|---:|---:|---:|
-| count | 4.8 | 5.0 | 0.96× | 5.0 |
-| distinct_event_name | 25.7 | 26.3 | 0.98× | 14.7 |
-| group_event_source | 24.9 | 26.0 | 0.96× | 17.1 |
-| group_region_event | 53.9 | 55.2 | 0.98× | 22.4 |
-| filter_error_code | 10.5 | 9.6 | 1.09× | 9.3 |
-| time_range | 3.0 | 4.1 | 0.73× | 4.1 |
-| topk_latest | 80.5 | 27.3 | 2.95× | 26.4 |
-| wide_strings | 172.7 | 172.1 | 1.00× | 176.6 |
-| nested_group | 82.2 | 25.3 | 3.25× | 26.2 |
-| limit_star | 14.6 | 12.7 | 1.15× | 14.4 |
-| like_user_agent | 22.5 | 23.4 | 0.96× | 24.1 |
-| join_dynamic_filter | 20.3 | 23.4 | 0.87× | 12.9 |
-| **total** | **515.4** | **410.5** | **1.26×** | **353.2** |
+| count | 4.5 | 4.4 | 1.02× | 4.6 |
+| distinct_event_name | 23.7 | 25.3 | 0.94× | 13.8 |
+| group_event_source | 23.8 | 24.2 | 0.98× | 15.3 |
+| group_region_event | 50.9 | 52.0 | 0.98× | 20.1 |
+| filter_error_code | 9.9 | 8.6 | 1.15× | 8.5 |
+| time_range | 2.8 | 3.5 | 0.80× | 3.6 |
+| topk_latest | 69.7 | 26.4 | 2.64× | 23.7 |
+| wide_strings | 158.2 | 157.3 | 1.01× | 153.7 |
+| nested_group | 76.4 | 23.9 | 3.20× | 24.0 |
+| limit_star | 13.4 | 11.4 | 1.18× | 11.6 |
+| like_user_agent | 20.2 | 21.4 | 0.94× | 21.7 |
+| join_dynamic_filter | 18.7 | 21.8 | 0.86× | 12.0 |
+| **total** | **472.2** | **380.2** | **1.24×** | **312.5** |
 
 ## Notes
 
@@ -106,6 +108,11 @@ Median ms. "Speedup" is upstream time divided by new-scan time.
   - `nested_group`: DataFusion reads only the `user_identity.type` leaf, where `ArrowReader` reads the whole struct.
   - `topk_latest`: DataFusion prunes with the running top-10 while it scans.
   - The dictionary results: DataFusion decodes dictionary pages straight into dictionary arrays.
+- **The hash join:**
+  - The new scan accepts DataFusion's join dynamic filter, so each file is checked against the join keys before it is read. `event_name` values are spread across every row group, so the check prunes almost nothing (no row groups, 10 of 485 pages) and costs about 13 ms single-threaded.
+  - Upstream's scan does not accept dynamic filters, so it does not pay that cost.
+  - With `DATAFUSION_OPTIMIZER_ENABLE_JOIN_DYNAMIC_FILTER_PUSHDOWN=false`, the new scan's join takes 122.6 ms single-threaded and 21.3 ms with default parallelism.
+  - Plain `register_parquet` over the same files pays the same cost: 67.9 ms with the filter, 56.1 ms without.
 - **Parallelism:**
   - The new scan hands DataFusion its files. DataFusion spreads them across partitions, and its `repartition_file_scans` rule splits files into byte ranges, so each row group is read by one partition.
   - Upstream distributes files with its own code.
@@ -117,7 +124,7 @@ Median ms. "Speedup" is upstream time divided by new-scan time.
 
 ## Reproduce
 
-You need Rust (the repositories pin the toolchain), Python 3 and about 10 GB of disk (6 GB of data, 1.6 GB per release build). Use the harness branches [`parquet-source-scan-bench`](https://github.com/debugmiller/datafusion-iceberg/tree/parquet-source-scan-bench) (`453c516`) and [`upstream-main-bench`](https://github.com/debugmiller/datafusion-iceberg/tree/upstream-main-bench) (`48b3f61`, which is `40c385a` plus the same query harness).
+You need Rust (the repositories pin the toolchain), Python 3 and about 10 GB of disk (6 GB of data, 1.6 GB per release build). Use the harness branches [`parquet-source-scan-bench`](https://github.com/debugmiller/datafusion-iceberg/tree/parquet-source-scan-bench) (`60c13f2`) and [`upstream-main-bench`](https://github.com/debugmiller/datafusion-iceberg/tree/upstream-main-bench) (`48b3f61`, which is `40c385a` plus the same query harness).
 
 ```sh
 # Data: 250 MB download, 2.2 GB of JSON once unpacked.
