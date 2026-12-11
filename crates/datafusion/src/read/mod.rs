@@ -16,6 +16,7 @@
 // under the License.
 
 mod file_scan_task_provider;
+pub(crate) mod parquet_scan;
 pub(crate) mod predicate;
 pub(crate) mod scan;
 

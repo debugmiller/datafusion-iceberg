@@ -20,10 +20,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
-use datafusion::common::utils::project_schema;
 use datafusion::common::{exec_datafusion_err, not_impl_err};
 use datafusion::datasource::sink::DataSinkExec;
-use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
 use datafusion::logical_expr::dml::InsertOp;
@@ -34,7 +32,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
 use iceberg::{Catalog, TableIdent};
 
-use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
+use crate::read::parquet_scan::parquet_scan;
 use crate::to_datafusion_error;
 use crate::write::commit::IcebergCommitSink;
 use crate::write::exec::IcebergWriteExec;
@@ -154,26 +152,16 @@ impl TableProvider for IcebergTableProvider {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (table, snapshot_id) = self.resolve().await?;
-        let schema = project_schema(&self.schema, projection)?;
-        let tasks = FileScanTaskProviderBuilder::new(
-            state.task_ctx(),
-            table.clone(),
-            Arc::clone(&schema),
+        parquet_scan(
+            state,
+            &table,
+            snapshot_id,
+            &self.schema,
+            projection,
+            filters,
+            limit,
         )
-        .with_snapshot_id(snapshot_id)
-        .with_filters(filters)
-        .build()
-        .await?;
-        let source = IcebergDataSource::builder(
-            state.config(),
-            schema,
-            table.file_io().clone(),
-            table.reader_builder(),
-            tasks,
-        )
-        .with_fetch(limit)
-        .build()?;
-        Ok(DataSourceExec::from_data_source(source))
+        .await
     }
 
     fn supports_filters_pushdown(
